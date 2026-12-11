@@ -14,7 +14,7 @@ import { expect } from 'chai'
 import { it } from 'mocha'
 
 for (const mode of ['sync', 'async'] as const) {
-  it(`matches Git in a linked worktree inside an ignored parent directory (${mode})`, async () => {
+  it(`matches Git in a main checkout and its linked worktree (${mode})`, async () => {
     const dir = realpathSync(
       mkdtempSync(Path.join(tmpdir(), 'gitignore-worktree-'))
     )
@@ -69,26 +69,27 @@ for (const mode of ['sync', 'async'] as const) {
         writeFileSync(gitfile, `gitdir: ${Path.relative(worktree, absolute)}\n`)
       }
       const gitignore = new Gitignore({ env })
-      for (const [path, ignored] of paths) {
-        if (path !== '.git') {
-          const result = spawnSync(
-            'git',
-            ['check-ignore', '--no-index', '--quiet', '--', path],
-            {
-              cwd: worktree,
-              env,
-            }
-          )
-          expect(result.status, result.stderr.toString()).to.equal(
-            ignored ? 0 : 1
-          )
+      for (const cwd of [worktree, main]) {
+        const cases: [string, boolean][] =
+          cwd === main ? [...paths, ['sandboxes/ordinary/new.ts', true]] : paths
+        for (const [path, ignored] of cases) {
+          if (path !== '.git') {
+            const result = spawnSync(
+              'git',
+              ['check-ignore', '--no-index', '--quiet', '--', path],
+              { cwd, env }
+            )
+            expect(result.status, result.stderr.toString()).to.equal(
+              ignored ? 0 : 1
+            )
+          }
+          const absolute = Path.join(cwd, path)
+          const actual =
+            mode === 'sync' ?
+              gitignore.ignoresSync(absolute)
+            : await gitignore.ignores(absolute)
+          expect(actual, absolute).to.equal(ignored)
         }
-        const absolute = Path.join(worktree, path)
-        const actual =
-          mode === 'sync' ?
-            gitignore.ignoresSync(absolute)
-          : await gitignore.ignores(absolute)
-        expect(actual, path).to.equal(ignored)
       }
     } finally {
       rmSync(dir, { recursive: true, force: true })
