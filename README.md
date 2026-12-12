@@ -73,3 +73,8 @@ The path to test. **Must end with / if it is a directory!**
 ### `.clearCache()`
 
 Clears the entire gitignore rule cache.
+
+# Thanks to
+
+- [@feiiiiii5](https://github.com/feiiiiii5) - git worktree support (https://github.com/jedwards1211/gitignore-fs/pull/5)
+
