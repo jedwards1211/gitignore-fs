@@ -203,8 +203,9 @@ export default class Gitignore {
   }
 
   private createDirectoryEntrySync(dir: string): DirectoryEntry {
-    if (this.isRoot(dir) || this.isGitRootSync(dir)) {
-      return this.createRootDirectoryEntrySync(dir)
+    const gitDir = this.gitDirectorySync(dir)
+    if (this.isRoot(dir) || gitDir) {
+      return this.createRootDirectoryEntrySync(dir, gitDir)
     }
     const parentEntry = this.getDirectoryEntrySync(Path.dirname(dir))
     const gitignore = Path.join(dir, '.gitignore')
@@ -222,8 +223,9 @@ export default class Gitignore {
   }
 
   private async createDirectoryEntry(dir: string): Promise<DirectoryEntry> {
-    if (this.isRoot(dir) || (await this.isGitRoot(dir))) {
-      return await this.createRootDirectoryEntry(dir)
+    const gitDir = await this.gitDirectory(dir)
+    if (this.isRoot(dir) || gitDir) {
+      return await this.createRootDirectoryEntry(dir, gitDir)
     }
     const parentEntry = await this.getDirectoryEntry(Path.dirname(dir))
     const gitignore = Path.join(dir, '.gitignore')
@@ -245,7 +247,10 @@ export default class Gitignore {
     return GIT_DIR ? Path.resolve(GIT_DIR) : undefined
   }
 
-  private createRootDirectoryEntrySync(dir: string): DirectoryEntry {
+  private createRootDirectoryEntrySync(
+    dir: string,
+    gitDir?: string
+  ): DirectoryEntry {
     const entry = new DirectoryEntry(dir)
     if (this.initialRules)
       entry.add(this.initialRules, { addToLoadedRules: false })
@@ -261,18 +266,19 @@ export default class Gitignore {
     }
     const coreExcludesFile = this.git.getCoreExcludesFileSync({ cwd: dir })
     if (coreExcludesFile) addGitignoreRules(coreExcludesFile)
-    const GIT_DIR = this.getGitDir()
-    if (GIT_DIR && dir === Path.dirname(GIT_DIR)) {
-      addGitignoreRules(Path.join(GIT_DIR, 'info', 'exclude'))
-    } else {
-      addGitignoreRules(Path.join(dir, '.git', 'info', 'exclude'))
-    }
+    const commonDir = this.commonGitDirectorySync(
+      gitDir ?? Path.join(dir, '.git')
+    )
+    addGitignoreRules(Path.join(commonDir, 'info', 'exclude'))
     addGitignoreRules(Path.join(dir, '.gitignore'))
     if (this.finalRules) entry.add(this.finalRules, { addToLoadedRules: false })
     return entry
   }
 
-  private async createRootDirectoryEntry(dir: string): Promise<DirectoryEntry> {
+  private async createRootDirectoryEntry(
+    dir: string,
+    gitDir?: string
+  ): Promise<DirectoryEntry> {
     const entry = new DirectoryEntry(dir)
     if (this.initialRules)
       entry.add(this.initialRules, { addToLoadedRules: false })
@@ -288,12 +294,10 @@ export default class Gitignore {
     }
     const coreExcludesFile = await this.git.getCoreExcludesFile({ cwd: dir })
     if (coreExcludesFile) await addGitignoreRules(coreExcludesFile)
-    const GIT_DIR = this.getGitDir()
-    if (GIT_DIR && dir === Path.dirname(GIT_DIR)) {
-      await addGitignoreRules(Path.join(GIT_DIR, 'info', 'exclude'))
-    } else {
-      await addGitignoreRules(Path.join(dir, '.git', 'info', 'exclude'))
-    }
+    const commonDir = await this.commonGitDirectory(
+      gitDir ?? Path.join(dir, '.git')
+    )
+    await addGitignoreRules(Path.join(commonDir, 'info', 'exclude'))
     await addGitignoreRules(Path.join(dir, '.gitignore'))
     if (this.finalRules) entry.add(this.finalRules, { addToLoadedRules: false })
     return entry
@@ -346,17 +350,77 @@ export default class Gitignore {
     return dir === Path.parse(dir).root
   }
 
-  private isGitRootSync(dir: string): boolean {
-    const GIT_DIR = this.getGitDir()
-    return GIT_DIR ?
-        dir === Path.dirname(GIT_DIR)
-      : this.isDirectorySync(Path.join(dir, '.git'))
+  // Linked worktrees and submodules store a gitfile instead of a .git directory.
+  private resolveGitFile(
+    gitFile: string,
+    contents: string
+  ): string | undefined {
+    const match = /^gitdir: ([^\r\n]+)\r?\n?$/.exec(contents)
+    return match?.[1] ?
+        Path.resolve(Path.dirname(gitFile), match[1])
+      : undefined
   }
 
-  private async isGitRoot(dir: string): Promise<boolean> {
-    const GIT_DIR = this.getGitDir()
-    return GIT_DIR ?
-        dir === Path.dirname(GIT_DIR)
-      : await this.isDirectory(Path.join(dir, '.git'))
+  private gitDirectorySync(dir: string): string | undefined {
+    const explicit = this.getGitDir()
+    if (explicit && dir !== Path.dirname(explicit)) return undefined
+    const dotGit = explicit ?? Path.join(dir, '.git')
+    try {
+      const stats = this.fs.statSync(dotGit)
+      if (stats.isDirectory()) return dotGit
+      if (stats.isFile()) {
+        const target = this.resolveGitFile(
+          dotGit,
+          this.fs.readFileSync(dotGit, 'utf8')
+        )
+        if (target && this.isDirectorySync(target)) return target
+      }
+    } catch {
+      // An explicitly configured GIT_DIR still defines the root if it cannot be read.
+    }
+    return explicit
+  }
+
+  private async gitDirectory(dir: string): Promise<string | undefined> {
+    const explicit = this.getGitDir()
+    if (explicit && dir !== Path.dirname(explicit)) return undefined
+    const dotGit = explicit ?? Path.join(dir, '.git')
+    try {
+      const stats = await this.fs.stat(dotGit)
+      if (stats.isDirectory()) return dotGit
+      if (stats.isFile()) {
+        const target = this.resolveGitFile(
+          dotGit,
+          await this.fs.readFile(dotGit, 'utf8')
+        )
+        if (target && (await this.isDirectory(target))) return target
+      }
+    } catch {
+      // An explicitly configured GIT_DIR still defines the root if it cannot be read.
+    }
+    return explicit
+  }
+
+  // A linked worktree has private administrative data but shares info/exclude with its common directory.
+  private commonGitDirectorySync(gitDir: string): string {
+    try {
+      const common = this.fs
+        .readFileSync(Path.join(gitDir, 'commondir'), 'utf8')
+        .replace(/[\r\n]+$/, '')
+      return common ? Path.resolve(gitDir, common) : gitDir
+    } catch {
+      return gitDir
+    }
+  }
+
+  private async commonGitDirectory(gitDir: string): Promise<string> {
+    try {
+      const common = (
+        await this.fs.readFile(Path.join(gitDir, 'commondir'), 'utf8')
+      ).replace(/[\r\n]+$/, '')
+      return common ? Path.resolve(gitDir, common) : gitDir
+    } catch {
+      return gitDir
+    }
   }
 }
